@@ -2,6 +2,7 @@ import express from "express";
 import dotenv from "dotenv";
 
 dotenv.config();
+
 const app = express();
 app.use(express.json());
 
@@ -10,158 +11,131 @@ const {
   VERIFY_TOKEN,
   WHATSAPP_TOKEN,
   PHONE_NUMBER_ID,
-  GRAPH_API_VERSION,
+  GRAPH_API_VERSION = "v23.0",
   OPENAI_API_KEY,
-  OPENAI_MODEL = "gpt-6.2-astra"
+  OPENAI_MODEL = "gpt-6.2-sol"
 } = process.env;
 
-const memory = new Map(); // Short-lived, in-memory chat context for this demo.
-
-function getText(message) {
-  return message?.type === "text" ? message.text?.body?.trim() : "";
-}
-
-async function sendWhatsAppText(to, body) {
-  if (!WHATSAPP_TOKEN || !PHONE_NUMBER_ID || !GRAPH_API_VERSION) {
-    console.log("WhatsApp credentials missing. Would reply to", to, ":", body);
+async function sendMessage(to, message) {
+  if (!WHATSAPP_TOKEN || !PHONE_NUMBER_ID) {
+    console.log("WhatsApp credentials are not configured.");
     return;
   }
 
-  const url = `https://graph.facebook.com/${GRAPH_API_VERSION}/${PHONE_NUMBER_ID}/messages`;
-  const response = await fetch(url, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${WHATSAPP_TOKEN}`,
-      "Content-Type": "application/json"
-    },
-    body: JSON.stringify({
-      messaging_product: "whatsapp",
-      recipient_type: "individual",
-      to,
-      type: "text",
-      text: { preview_url: false, body: String(body).slice(0, 4000) }
-    })
-  });
+  const response = await fetch(
+    `https://graph.facebook.com/${GRAPH_API_VERSION}/${PHONE_NUMBER_ID}/messages`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${WHATSAPP_TOKEN}`,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({
+        messaging_product: "whatsapp",
+        to,
+        type: "text",
+        text: { body: message.slice(0, 4000) }
+      })
+    }
+  );
 
   if (!response.ok) {
-    const details = await response.text();
-    console.error("WhatsApp send failed:", response.status, details);
+    console.error("WhatsApp error:", await response.text());
   }
 }
 
-async function askAI(userId, prompt) {
+async function askAI(question) {
   if (!OPENAI_API_KEY) {
-    return "AI chat isn't configured yet. Ask the bot owner to add an AI API key.";
+    return "AI is not configured yet. ⚡";
   }
 
-  const previous = memory.get(userId) || [];
-  const input = [
-    ...previous,
-    { role: "user", content: prompt }
-  ];
+  try {
+    const response = await fetch(
+      "https://api.openai.com/v1/responses",
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${OPENAI_API_KEY}`,
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({
+          model: OPENAI_MODEL,
+          instructions: "You are SPEED, a friendly and helpful WhatsApp assistant. Keep replies concise and age-appropriate.",
+          input: question
+        })
+      }
+    );
 
-  const response = await fetch("https://api.openai.com/v1/responses", {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${OPENAI_API_KEY}`,
-      "Content-Type": "application/json"
-    },
-    body: JSON.stringify({
-      model: OPENAI_MODEL,
-      instructions: "You are SPEED, a friendly, helpful WhatsApp assistant. Keep replies concise and age-appropriate.",
-      input
-    })
-  });
+    if (!response.ok) {
+      console.error("AI error:", await response.text());
+      return "AI is temporarily unavailable.";
+    }
 
-  if (!response.ok) {
-    console.error("AI request failed:", response.status, await response.text());
-    return "Sorry, AI chat is temporarily unavailable.";
+    const data = await response.json();
+    return data.output_text || "I couldn't generate a reply.";
+  } catch (error) {
+    console.error(error);
+    return "Something went wrong.";
   }
-
-  const data = await response.json();
-  const answer = data.output_text || "I couldn't create a reply just now.";
-  memory.set(userId, [
-    ...input,
-    { role: "assistant", content: answer }
-  ].slice(-10));
-  return answer;
 }
 
-async function handleMessage(from, text) {
-  const lower = text.toLowerCase();
+async function handleMessage(text) {
+  const command = text.trim().toLowerCase();
 
-  if (lower === ".help") {
+  if (command === ".help") {
     return [
       "⚡ SPEED BOT COMMANDS",
-      ".help — show commands",
-      ".about — about SPEED",
-      ".joke — get a joke",
-      ".ai your question — chat with AI",
       "",
-      "This starter currently supports individual chats only."
-    ].join("\\n");
+      ".help - Show commands",
+      ".about - About SPEED",
+      ".joke - Get a joke",
+      ".ai your question - Chat with AI"
+    ].join("\n");
   }
 
-  if (lower === ".about") {
-    return "⚡ SPEED is your friendly WhatsApp assistant.";
+  if (command === ".about") {
+    return "⚡ SPEED is your personal WhatsApp assistant!";
   }
 
-  if (lower === ".joke") {
-    return "Why did the computer go to the doctor? It had a virus! 😄";
+  if (command === ".joke") {
+    return "Why did the computer go to the doctor? It had a virus! 😂";
   }
 
-  if (lower.startsWith(".ai ")) {
-    return await askAI(from, text.slice(4).trim());
+  if (command.startsWith(".ai ")) {
+    return await askAI(text.slice(4).trim());
   }
 
-  if (["hi", "hello", "hey", "good morning", "good evening"].includes(lower)) {
-    return "Hello! 👋 I'm SPEED. Type .help to see what I can do.";
+  if (["hi", "hello", "hey"].includes(command)) {
+    return "Hello! 👋 I'm SPEED. Type .help to see my commands.";
   }
 
-  return "I'm SPEED. Type .help for commands, or use .ai followed by your question.";
+  return "I'm SPEED! Type .help to see my commands.";
 }
 
-// Meta webhook verification.
 app.get("/webhook", (req, res) => {
   const mode = req.query["hub.mode"];
   const token = req.query["hub.verify_token"];
   const challenge = req.query["hub.challenge"];
 
-  if (mode === "subscribe" && token && token === VERIFY_TOKEN) {
+  if (mode === "subscribe" && token === VERIFY_TOKEN) {
     return res.status(200).send(challenge);
   }
-  return res.sendStatus(403);
+
+  res.sendStatus(403);
 });
 
-// Receive incoming WhatsApp messages.
 app.post("/webhook", async (req, res) => {
-  // Acknowledge quickly; process the event after returning 200.
   res.sendStatus(200);
 
   try {
-    const entries = req.body?.entry || [];
-    for (const entry of entries) {
+    for (const entry of req.body?.entry || []) {
       for (const change of entry.changes || []) {
-        const value = change.value || {};
-        for (const message of value.messages || []) {
-          const from = message.from;
-          const text = getText(message);
-          if (!from || !text) continue;
+        for (const message of change.value?.messages || []) {
+          if (message.type !== "text") continue;
 
-          const reply = await handleMessage(from, text);
-          await sendWhatsAppText(from, reply);
+          const reply = await handleMessage(message.text.body);
+          await sendMessage(message.from, reply);
         }
       }
     }
-  } catch (error) {
-    console.error("Webhook processing error:", error);
-  }
-});
-
-app.get("/", (_req, res) => {
-  res.type("text").send("SPEED BOT is running. Webhook endpoint: /webhook");
-});
-
-app.listen(PORT, () => {
-  console.log(`SPEED BOT listening on port ${PORT}`);
-});
+  } catch (error
